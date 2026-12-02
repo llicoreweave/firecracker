@@ -15,7 +15,7 @@ use crate::vstate::memory::{GuestRegionMmap, MemoryError};
 pub struct NumaConfig {
     /// Ordered proximity domains, starting at zero.
     pub nodes: Vec<NumaNode>,
-    /// Row-major SLIT distances, including diagonal entries.
+    /// Row-major guest NUMA distances, including diagonal entries.
     pub distances: Vec<Vec<u8>>,
 }
 
@@ -25,7 +25,7 @@ pub struct NumaConfig {
 pub struct NumaNode {
     /// Physical host NUMA node, with IDs below 64.
     pub host_node: u32,
-    /// Guest APIC/vCPU IDs.
+    /// Guest vCPU indices (APIC IDs on x86_64).
     pub vcpus: Vec<u8>,
     /// One physical host CPU for each corresponding vCPU.
     pub host_cpus: Vec<u32>,
@@ -77,6 +77,14 @@ impl NumaConfig {
         }
         if seen.len() != cpus as usize || memory != memory_mib {
             return Err("NUMA CPU/memory totals do not match machine configuration".into());
+        }
+        #[cfg(target_arch = "aarch64")]
+        if self.distances.iter().enumerate().any(|(source, row)| {
+            row.iter()
+                .enumerate()
+                .any(|(target, distance)| *distance != self.distances[target][source])
+        }) {
+            return Err("ARM device-tree NUMA distances must be symmetric".into());
         }
         Ok(())
     }
@@ -201,6 +209,14 @@ impl NumaConfig {
                 .position(|&v| v == vcpu)
                 .map(|i| n.host_cpus[i])
         })
+    }
+
+    /// Configured guest proximity domain for a vCPU index.
+    pub fn guest_node(&self, vcpu: u8) -> Option<u32> {
+        self.nodes
+            .iter()
+            .position(|node| node.vcpus.contains(&vcpu))
+            .map(|index| u32::try_from(index).expect("at most 64 NUMA domains"))
     }
 
     /// ACPI 6.x CPU/memory affinity and locality tables.
@@ -423,7 +439,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_arch = "x86_64")]
     fn test_numa_resources_revalidate_preboot_updates() {
         use crate::resources::VmResources;
         let mut resources = VmResources {
@@ -440,6 +455,16 @@ mod tests {
         resources.machine_config.mem_size_mib -= 2;
         resources.pci_enabled = false;
         resources.validate_numa().unwrap_err();
+    }
+
+    #[test]
+    fn test_numa_distance_matrix_platform_semantics() {
+        let mut c = config();
+        c.distances[0][1] = 31;
+        assert_eq!(
+            c.validate(64, 1048576).is_ok(),
+            cfg!(target_arch = "x86_64")
+        );
     }
 
     /// Opt-in hardware check on any host with two permitted NUMA nodes.
@@ -489,7 +514,8 @@ mod tests {
                 .unwrap();
             let host_node = c.nodes[domain].host_node;
             assert!(line.contains(&format!("bind:{host_node}")), "{line}");
-            assert!(line.contains(&format!("N{host_node}=512")), "{line}");
+            let pages = region.len() / crate::arch::host_page_size() as u64;
+            assert!(line.contains(&format!("N{host_node}={pages}")), "{line}");
             eprintln!("{line}");
         }
     }

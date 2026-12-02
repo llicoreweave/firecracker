@@ -319,8 +319,8 @@ impl VmResources {
     /// Validate again at boot, including changes made through the preboot API.
     pub fn validate_numa(&self) -> Result<(), String> {
         if let Some(numa) = &self.numa {
-            if !cfg!(target_arch = "x86_64") || !self.pci_enabled {
-                return Err("NUMA requires x86_64 and --enable-pci".into());
+            if !self.pci_enabled {
+                return Err("NUMA requires --enable-pci".into());
             }
             numa.validate(
                 self.machine_config.vcpu_count,
@@ -341,9 +341,10 @@ impl VmResources {
             if self.machine_config.pcie_hotplug_ports != 0 {
                 return Err("static PCI topology cannot use hotplug ports".into());
             }
-            if !cfg!(target_arch = "x86_64") || !self.pci_enabled {
-                return Err("explicit PCI topology requires x86_64 and --enable-pci".into());
+            if !self.pci_enabled {
+                return Err("explicit PCI topology requires --enable-pci".into());
             }
+            topology.validate_platform()?;
             crate::devices::pci::static_topology::StaticTopology::new(
                 topology,
                 &self.device_passthrough.configs,
@@ -860,6 +861,7 @@ mod tests {
         resources.validate().unwrap_err();
         resources.pci_topology = Some(PciTopologyConfig {
             roots: vec![PciRootConfig {
+                segment: 0,
                 bus: 0,
                 last_bus: 0,
                 numa_node: None,

@@ -12,9 +12,7 @@ use super::persist::{DeviceStates, MmdsState, VirtioDeviceState};
 use crate::EventManager;
 use crate::device_manager::DevicePersistError;
 use crate::devices::pci::PciSegment;
-#[cfg(target_arch = "x86_64")]
-use crate::devices::pci::bar_placement::pci_root_windows;
-use crate::devices::pci::bar_placement::place_grouped_vfio_bars;
+use crate::devices::pci::bar_placement::{pci_root_windows, place_grouped_vfio_bars};
 use crate::devices::pci::root_port::{PciRootPortRestoreError, PciRootPortState};
 use crate::devices::pci::static_topology::StaticTopology;
 use crate::devices::virtio::balloon::Balloon;
@@ -65,7 +63,7 @@ pub enum PciPlacement {
 }
 
 pub struct PciDevices {
-    /// PCIe segment of the VMM. We currently support a single PCIe segment.
+    /// Shared ECAM transport and bus registry for the configured PCI roots.
     pub pci_segment: PciSegment,
     /// All VirtIO PCI devices of the system
     pub virtio_devices: HashMap<VirtioDeviceId, Arc<Mutex<VirtioPciDevice>>>,
@@ -303,20 +301,8 @@ impl PciDevices {
         if let Some(plan) = &self.topology {
             let segment = &self.pci_segment;
             for root in &plan.config.roots {
-                let mem32 = pci_root_windows(
-                    plan,
-                    &self.topology_ranges,
-                    root.bus,
-                    false,
-                    (segment.start_of_mem32_area, segment.end_of_mem32_area),
-                );
-                let mem64 = pci_root_windows(
-                    plan,
-                    &self.topology_ranges,
-                    root.bus,
-                    true,
-                    (segment.start_of_mem64_area, segment.end_of_mem64_area),
-                );
+                let mem32 = self.root_windows(root.bus, false);
+                let mem64 = self.root_windows(root.bus, true);
                 PciSegment::append_configured_root(
                     dsdt_data,
                     segment.mmio_config_address,
@@ -424,6 +410,9 @@ impl PciDevices {
         topology: &crate::vmm_config::pci_topology::PciTopologyConfig,
         configs: &[DevicePassthroughConfig],
     ) -> Result<(), PciManagerError> {
+        topology
+            .validate_platform()
+            .map_err(PciManagerError::Topology)?;
         if !self.pci_segment.root_ports.is_empty() {
             return Err(PciManagerError::Topology(
                 "static graph cannot use hotplug ports".into(),
@@ -454,6 +443,20 @@ impl PciDevices {
         }
         self.topology = Some(Box::new(plan));
         Ok(())
+    }
+
+    /// BAR windows belonging to a configured root, including root-zero virtio BARs.
+    pub(crate) fn root_windows(&self, root_bus: u8, prefetch: bool) -> Vec<(u64, u64)> {
+        let segment = &self.pci_segment;
+        let aperture = if prefetch {
+            (segment.start_of_mem64_area, segment.end_of_mem64_area)
+        } else {
+            (segment.start_of_mem32_area, segment.end_of_mem32_area)
+        };
+        self.topology.as_ref().map_or_else(
+            || vec![aperture],
+            |plan| pci_root_windows(plan, &self.topology_ranges, root_bus, prefetch, aperture),
+        )
     }
 
     /// Open upstream VFIO devices, allocate BARs within the supplied graph, and install it.
@@ -1249,11 +1252,13 @@ mod tests {
             let topology = PciTopologyConfig {
                 roots: vec![
                     PciRootConfig {
+                        segment: 0,
                         bus: 0,
                         last_bus: 2,
                         numa_node: None,
                     },
                     PciRootConfig {
+                        segment: if cfg!(target_arch = "aarch64") { 1 } else { 0 },
                         bus: 25,
                         last_bus: 25,
                         numa_node: None,

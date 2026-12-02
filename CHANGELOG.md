@@ -10,6 +10,9 @@ and this project adheres to
 
 ### Added
 
+- Explicit aarch64 NUMA and static PCI topology through device-tree CPU, RAM and
+  PCI-root locality, configured PCI domains and NUMA distances.
+
 - Caller-configured PCI roots, bridges, bus numbers and endpoint addresses with
   NUMA root affinity. See [NUMA and PCI topology](docs/pci-numa.md).
 

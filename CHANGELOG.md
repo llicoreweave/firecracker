@@ -10,9 +10,13 @@ and this project adheres to
 
 ### Added
 
+- VFIO MSI interrupts for assigned devices without MSI-X, including bounded
+  multiple messages and per-vector masking.
+
 - Added `pci_mmio64.base_gib` and `pci_mmio64.size_gib` machine settings for the
   preboot PCI MMIO64 aperture on x86_64 and aarch64. See
   [PCI MMIO64 configuration](docs/pci-mmio64.md).
+
 - [#6226](https://github.com/firecracker-microvm/firecracker/pull/6226),
   [#6227](https://github.com/firecracker-microvm/firecracker/pull/6227),
   [#6228](https://github.com/firecracker-microvm/firecracker/pull/6228),
@@ -21,6 +25,7 @@ and this project adheres to
   after hot-plugging a device. New configuration options have been added
   (`pcie_hotplug_ports` and a `force` option for `DELETE`). See the
   [Device Hotplugging](docs/device-hotplug.md) documentation page for details.
+
 - [#2046](https://github.com/firecracker-microvm/firecracker/issues/2046): The
   `SendCtrlAltDel` action is now supported on aarch64. It injects a virtual
   power-button press through a new PL061 GPIO controller exposed to the guest as
@@ -28,9 +33,11 @@ and this project adheres to
   previously rejected the action with a 400). The controller's register state is
   saved and restored with the microVM, which bumps the snapshot version to
   `13.0.0`.
+
 - [#6237](https://github.com/firecracker-microvm/firecracker/pull/6237): Added
   balloon and virtio-mem memory reclamation for shared memfd-backed guest
   memory, such as memory shared with vhost-user devices.
+
 - [#6123](https://github.com/firecracker-microvm/firecracker/pull/6123),
   [#6128](https://github.com/firecracker-microvm/firecracker/pull/6128),
   [#6131](https://github.com/firecracker-microvm/firecracker/pull/6131),
@@ -44,16 +51,19 @@ and this project adheres to
   exceed the vCPU count. Custom seccomp filters must include the new
   `blk_worker` thread category. See
   [block documentation](docs/block.md#threaded-mode-and-multiqueue).
+
 - [#6402](https://github.com/firecracker-microvm/firecracker/pull/6402): Added
   `drive_overrides` to the `PUT /snapshot/load` API, which overrides the backing
   files of block devices when loading a snapshot. See
   [Overriding host resources](docs/snapshotting/snapshot-support.md#overriding-host-resources)
   for more information.
+
 - [#6402](https://github.com/firecracker-microvm/firecracker/pull/6402): Added
   `pmem_overrides` to the `PUT /snapshot/load` API, which overrides the backing
   files of pmem devices when loading a snapshot. See
   [Overriding host resources](docs/snapshotting/snapshot-support.md#overriding-host-resources)
   for more information.
+
 - [#6362](https://github.com/firecracker-microvm/firecracker/pull/6362): Added
   the `SharedMemfd` memory backend (developer preview): guest memory is backed
   by a single memfd, laid out like a memory snapshot file, which is handed to an

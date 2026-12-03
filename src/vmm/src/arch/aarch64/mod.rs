@@ -194,6 +194,7 @@ pub fn configure_system_for_boot(
         device_manager,
         vm.get_irqchip(),
         initrd,
+        vm.common.numa.as_ref(),
     )?;
 
     let fdt_address = GuestAddress(get_fdt_addr(vm.guest_memory()));

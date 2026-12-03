@@ -439,7 +439,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_arch = "x86_64")]
     fn test_numa_resources_revalidate_preboot_updates() {
         use crate::resources::VmResources;
         let mut resources = VmResources {

@@ -40,7 +40,7 @@ use crate::pci::bus::PciBusError;
 use crate::resources::VmResources;
 use crate::seccomp::BpfProgram;
 use crate::snapshot::Persist;
-use crate::vfio::{BarWindow, PreparedVfioDevice};
+use crate::vfio::{BarWindow, PreparedVfioDevice, StaticBarReservations};
 use crate::vfio::{
     VfioContainer, VfioDevice, VfioError, vfio_create_kvm_vfio_device_and_vfio_container,
     vfio_dma_map_guest_memory,
@@ -507,12 +507,14 @@ impl PciDevices {
             .enumerate()
             .flat_map(|(i, d)| d.requirements().into_iter().map(move |r| (i, r)))
             .collect();
-        let placements = place_grouped_vfio_bars(
+        let allocation = place_grouped_vfio_bars(
             &mut vm.resource_allocator(),
             requirements.clone(),
             &paths,
             Some(plan),
         )?;
+        let reservations = Arc::new(StaticBarReservations::new(vm.clone(), allocation.windows));
+        let placements = allocation.placements;
         let ranges: Vec<_> = placements
             .iter()
             .map(|&(i, slot, addr)| {
@@ -537,7 +539,7 @@ impl PciDevices {
                 .iter()
                 .filter_map(|&(i, slot, addr)| (i == index).then_some((slot, addr)))
                 .collect();
-            let device = device.finish(vm, sbdf, &layout)?;
+            let device = device.finish(vm, sbdf, &layout, reservations.clone())?;
             let areas = device.emulated_areas.clone();
             let device = Arc::new(Mutex::new(device));
             self.pci_segment

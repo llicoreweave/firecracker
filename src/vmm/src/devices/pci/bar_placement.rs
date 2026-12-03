@@ -6,11 +6,14 @@ use crate::vfio::{BarRequirement, BarSlot, BarWindow};
 use crate::vstate::resources::ResourceAllocator;
 use std::collections::BTreeMap;
 
-/// Choose the guest addresses of VFIO BARs, given as `(device, requirement)` pairs.
-///
-/// BARs are naturally aligned powers of two. Placing them largest first, each at the highest
-/// suitable address of its window, packs them without fragmentation below the top of the window,
-/// away from the virtio-pci BARs which are allocated from the bottom.
+/// BAR addresses and the complete allocator reservations which own them.
+#[derive(Debug)]
+pub(crate) struct StaticBarAllocation {
+    pub placements: Vec<(usize, BarSlot, u64)>,
+    pub windows: Vec<(BarWindow, vm_allocator::RangeInclusive)>,
+}
+
+/// Choose naturally aligned BAR addresses while preserving bridge window granularity.
 #[cfg(test)]
 fn place_static_vfio_bars(
     allocator: &mut ResourceAllocator,
@@ -22,7 +25,7 @@ fn place_static_vfio_bars(
         .enumerate()
         .map(|(i, root)| vec![*root, u8::try_from(i).unwrap()])
         .collect();
-    place_grouped_vfio_bars(allocator, requirements, &paths, None)
+    place_grouped_vfio_bars(allocator, requirements, &paths, None).map(|a| a.placements)
 }
 
 struct SubtreeBars {
@@ -101,7 +104,9 @@ pub(crate) fn place_grouped_vfio_bars(
     requirements: Vec<(usize, BarRequirement)>,
     paths: &[Vec<u8>],
     plan: Option<&StaticTopology>,
-) -> Result<Vec<(usize, BarSlot, u64)>, vm_allocator::Error> {
+) -> Result<StaticBarAllocation, vm_allocator::Error> {
+    // Planning must not leak earlier reservations if a later window is exhausted.
+    let mut candidate = allocator.clone();
     let mut groups = BTreeMap::<(u8, u8), Vec<(usize, BarRequirement)>>::new();
     for (device, bar) in requirements {
         let (bus, root) = if plan.is_some() {
@@ -113,6 +118,7 @@ pub(crate) fn place_grouped_vfio_bars(
     }
     let mut next = [None, None];
     let mut placed = Vec::new();
+    let mut windows = Vec::new();
     for bars in groups.values() {
         for (index, kind) in [BarWindow::Mmio32, BarWindow::Mmio64]
             .into_iter()
@@ -128,8 +134,8 @@ pub(crate) fn place_grouped_vfio_bars(
             }
             let layout = subtree_bars(&bars, paths, if plan.is_some() { 2 } else { 1 })?;
             let parent = match kind {
-                BarWindow::Mmio32 => &mut allocator.mmio32_memory,
-                BarWindow::Mmio64 => &mut allocator.mmio64_memory,
+                BarWindow::Mmio32 => &mut candidate.mmio32_memory,
+                BarWindow::Mmio64 => &mut candidate.mmio64_memory,
             };
             let policy = match next[index] {
                 Some(cursor) => {
@@ -139,6 +145,7 @@ pub(crate) fn place_grouped_vfio_bars(
             };
             let range = parent.allocate(layout.size, layout.alignment, policy)?;
             next[index] = range.end().checked_add(1);
+            windows.push((kind, range));
             placed.extend(
                 layout
                     .entries
@@ -147,7 +154,11 @@ pub(crate) fn place_grouped_vfio_bars(
             );
         }
     }
-    Ok(placed)
+    *allocator = candidate;
+    Ok(StaticBarAllocation {
+        placements: placed,
+        windows,
+    })
 }
 
 /// Firmware root windows are disjoint and cover each bridge's 1-MiB decoding
@@ -197,6 +208,62 @@ pub(crate) fn pci_root_windows(
 #[cfg(test)]
 mod static_placement_tests {
     use super::*;
+
+    #[test]
+    fn static_placement_owns_full_windows_and_rolls_back_exhaustion() {
+        for sizes in [vec![4096], vec![16 << 20, 32 << 20]] {
+            let mut allocator = ResourceAllocator::new();
+            let original = allocator.mmio32_memory.clone();
+            let requirements = sizes
+                .into_iter()
+                .enumerate()
+                .map(|(index, size)| {
+                    (
+                        0,
+                        BarRequirement {
+                            slot: BarSlot::Bar(u8::try_from(index).unwrap()),
+                            size,
+                            window: BarWindow::Mmio32,
+                        },
+                    )
+                })
+                .collect();
+            let allocation =
+                place_grouped_vfio_bars(&mut allocator, requirements, &[vec![13, 0]], None)
+                    .unwrap();
+            // Release the exact reserved windows, including bridge padding.
+            for (kind, range) in allocation.windows {
+                assert_eq!(kind, BarWindow::Mmio32);
+                allocator.mmio32_memory.free(&range).unwrap();
+            }
+            assert_eq!(allocator.mmio32_memory, original);
+        }
+
+        let mut allocator = ResourceAllocator::with_mmio64_range(1 << 40, 1 << 20).unwrap();
+        let original32 = allocator.mmio32_memory.clone();
+        let original64 = allocator.mmio64_memory.clone();
+        let requirements = vec![
+            (
+                0,
+                BarRequirement {
+                    slot: BarSlot::Bar(0),
+                    size: 4096,
+                    window: BarWindow::Mmio32,
+                },
+            ),
+            (
+                0,
+                BarRequirement {
+                    slot: BarSlot::Bar(2),
+                    size: 2 << 20,
+                    window: BarWindow::Mmio64,
+                },
+            ),
+        ];
+        place_grouped_vfio_bars(&mut allocator, requirements, &[vec![13, 0]], None).unwrap_err();
+        assert_eq!(allocator.mmio32_memory, original32);
+        assert_eq!(allocator.mmio64_memory, original64);
+    }
 
     #[test]
     fn static_placement_nested_siblings_and_interleaved_numa_roots() {
@@ -306,8 +373,9 @@ mod static_placement_tests {
             })
             .collect();
         let mut allocator = ResourceAllocator::new();
-        let placed =
-            place_grouped_vfio_bars(&mut allocator, requirements, &paths, Some(&plan)).unwrap();
+        let placed = place_grouped_vfio_bars(&mut allocator, requirements, &paths, Some(&plan))
+            .unwrap()
+            .placements;
         let address = |dev| placed.iter().find(|(d, _, _)| *d == dev).unwrap().2;
         // The neighboring downstream bridge must not decode either endpoint
         // on the first bridge's bus, even with interleaved configuration order.
@@ -390,7 +458,8 @@ mod static_placement_tests {
             let mut allocator = ResourceAllocator::with_mmio64_range(base, size).unwrap();
             let placed =
                 place_grouped_vfio_bars(&mut allocator, requirements.clone(), &paths, Some(&plan))
-                    .unwrap();
+                    .unwrap()
+                    .placements;
             let ranges: Vec<_> = placed
                 .iter()
                 .map(|(dev, slot, base)| {

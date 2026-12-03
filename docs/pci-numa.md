@@ -30,8 +30,8 @@ PCI ancestry or locality to choose any of these settings.
     ]
   },
   "device-passthrough": [
-    {"id": "gpu0", "sbdf": "0000:a0:00.0", "pci_address": {"bus": 7, "device": 0, "function": 0}},
-    {"id": "gpu1", "sbdf": "0000:b0:00.0", "pci_address": {"bus": 25, "device": 0, "function": 0}}
+    {"id": "gpu0", "sbdf": "0000:a0:00.0", "peer_dma": true, "pci_address": {"bus": 7, "device": 0, "function": 0}},
+    {"id": "gpu1", "sbdf": "0000:b0:00.0", "peer_dma": true, "pci_address": {"bus": 25, "device": 0, "function": 0}}
   ]
 }
 ```
@@ -82,12 +82,32 @@ thread pins to its corresponding host CPU before entering KVM. CPU locality,
 effective affinity, RAM totals, and the explicit PCI graph are validated. Host
 CPU pinning does not reserve those CPUs exclusively.
 
-## Interrupts
+## Peer DMA and interrupts
+
+Set `device-passthrough[].peer_dma: true` on endpoints whose large prefetchable
+BARs must be visible to other assigned devices. This requires a static graph.
+All devices in that graph then share rust-vmm's VFIO cdev/IOMMUFD backend; only
+flagged endpoints export prefetchable 64-bit BARs of at least 1 GiB. Without the
+flag, upstream's legacy VFIO container path is retained. The VMM does not infer
+peer-DMA policy from host PCI ancestry or NUMA placement.
+
+The runtime must expose `/dev/iommu`, the assigned `/dev/vfio/devices/vfioN`
+character devices, and their selected sysfs `vfio-dev` entries in the jail.
+These replace the group-device paths for this mode. Device ownership remains the
+runtime's responsibility. Peer DMA requires compatible host DMA-BUF and IOMMUFD
+support; startup fails if an explicitly requested export/import cannot be made.
+Startup validates exports with memory decoding temporarily enabled and bus
+mastering disabled, then removes those imports and restores the initial command
+register before any vCPU starts. Enabling memory decoding in the guest creates
+the persistent imports. BAR addresses stay fixed for every static endpoint,
+including devices which do not export peer BARs. Memory decode disable removes a
+device's imports, and re-enable recreates them; a remapping failure stops the
+VM. All assigned DMA initiators stop before peer mappings are torn down.
 
 Devices exposing MSI-X keep upstream's interrupt model. Devices that expose only
 MSI, including some PCIe switch control functions, use emulated MSI with bounded
-multiple messages and per-vector masks. Legacy INTx is not supported. BAR
-addresses remain fixed for every static endpoint.
+multiple messages and per-vector masks. Legacy INTx is not supported. A boot
+check alone does not validate GPU peer transfers.
 
 ## Runtime integration
 

@@ -102,6 +102,8 @@ pub enum CustomCpuTemplateOrPath {
 #[serde(rename_all = "kebab-case")]
 #[allow(missing_docs)]
 pub struct VmmConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub numa: Option<crate::numa::NumaConfig>,
     pub balloon: Option<BalloonDeviceConfig>,
     pub drives: Vec<BlockDeviceConfig>,
     pub boot_source: BootSourceConfig,
@@ -294,6 +296,7 @@ impl VmResources {
             resources.set_enclave_config(enclave);
         }
 
+        resources.numa = vmm_config.numa;
         resources.validate_numa().map_err(ResourcesError::Numa)?;
 
         for config in vmm_config.device_passthrough {
@@ -794,6 +797,7 @@ impl From<&VmResources> for VmmConfig {
             memory_hotplug: resources.memory_hotplug.clone(),
             enclave: resources.enclave.clone(),
             device_passthrough: resources.device_passthrough.configs.clone(),
+            numa: resources.numa.clone(),
         }
     }
 }

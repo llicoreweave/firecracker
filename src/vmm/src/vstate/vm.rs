@@ -9,8 +9,8 @@ use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Seek, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Barrier, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 #[cfg(target_arch = "x86_64")]
 use kvm_bindings::KVM_IRQCHIP_IOAPIC;
@@ -42,7 +42,7 @@ use crate::vstate::memory::{
     GuestRegionMmapExt, MemoryError,
 };
 use crate::vstate::resources::ResourceAllocator;
-use crate::vstate::vcpu::{StartThreadedError, VcpuError, VcpuHandle};
+use crate::vstate::vcpu::{StartThreadedError, VcpuError, VcpuHandle, VcpuStartupBarrier};
 use crate::{DirtyBitmap, Vcpu, mem_size_mib};
 
 /// Maximum number of vCPUs supported by a KVM microVM.
@@ -77,6 +77,8 @@ pub struct RoutingEntry {
 /// Architecture independent parts of a VM.
 #[derive(Debug)]
 pub struct VmCommon {
+    /// Private NUMA placement for cold boots only.
+    pub numa: Option<crate::numa::NumaConfig>,
     /// The KVM file descriptor used to access this KvmVm.
     pub fd: VmFd,
     max_memslots: u32,
@@ -97,6 +99,7 @@ pub struct VmCommon {
     pub vcpus_handles: Mutex<Vec<VcpuHandle>>,
     /// Event fd written to by vCPUs on exit.
     pub vcpus_exit_evt: EventFd,
+    device_failure: AtomicBool,
     /// Test-only countdown that forces the Nth-next `set_user_memory_region` call to fail, used
     /// to exercise partial-failure handling. 0 means never fail.
     #[cfg(test)]
@@ -211,6 +214,7 @@ impl KvmVm {
         let vcpus_exit_evt = EventFd::new(libc::EFD_NONBLOCK).map_err(VmError::EventFd)?;
 
         Ok(VmCommon {
+            numa: None,
             fd,
             max_memslots: kvm.max_nr_memslots(),
             guest_memory: GuestMemoryMmap::default(),
@@ -222,6 +226,7 @@ impl KvmVm {
             uffd: None,
             vcpus_handles: Mutex::new(Vec::new()),
             vcpus_exit_evt,
+            device_failure: AtomicBool::new(false),
             #[cfg(test)]
             fail_set_user_memory_region_in: AtomicU32::new(0),
         })
@@ -265,6 +270,16 @@ impl KvmVm {
         &self.common.vcpus_exit_evt
     }
 
+    /// Signal a device error that requires stopping the VM.
+    pub(crate) fn request_device_failure(&self) -> std::io::Result<()> {
+        self.common.device_failure.store(true, Ordering::Release);
+        self.vcpus_exit_evt().write(1)
+    }
+
+    pub(crate) fn device_failed(&self) -> bool {
+        self.common.device_failure.load(Ordering::Acquire)
+    }
+
     /// Returns a locked reference to the vCPU handles.
     pub fn vcpus_handles(&self) -> MutexGuard<'_, Vec<VcpuHandle>> {
         self.common.vcpus_handles.lock().expect("Poisoned lock")
@@ -286,7 +301,7 @@ impl KvmVm {
         vcpu_seccomp_filter: Arc<crate::seccomp::BpfProgram>,
     ) -> Result<(), StartVcpusError> {
         let vcpu_count = vcpus.len();
-        let barrier = Arc::new(Barrier::new(vcpu_count + 1));
+        let barrier = Arc::new(VcpuStartupBarrier::new(vcpu_count + 1));
 
         let stdin = std::io::stdin().lock();
         stdin.set_raw_mode().inspect_err(|&err| {
@@ -303,11 +318,16 @@ impl KvmVm {
             #[cfg(target_arch = "x86_64")]
             vcpu.kvm_vcpu.set_pio_bus(self.pio_bus.clone());
 
-            handles.push(vcpu.start_threaded(
-                self,
-                vcpu_seccomp_filter.clone(),
-                barrier.clone(),
-            )?);
+            let handle =
+                match vcpu.start_threaded(self, vcpu_seccomp_filter.clone(), barrier.clone()) {
+                    Ok(handle) => handle,
+                    Err(error) => {
+                        barrier.abort();
+                        handles.clear();
+                        return Err(error.into());
+                    }
+                };
+            handles.push(handle);
         }
         drop(handles);
         barrier.wait();
@@ -803,7 +823,7 @@ impl KvmVm {
 
         if self.common.fd.check_extension(kvm_ioctls::Cap::MsiDevid) {
             entry.flags = KVM_MSI_VALID_DEVID;
-            entry.u.msi.__bindgen_anon_1.devid = pci_sbdf.into();
+            entry.u.msi.__bindgen_anon_1.devid = pci_sbdf.msi_device_id();
         }
 
         self.common
@@ -1127,6 +1147,8 @@ pub(crate) mod tests {
     // Auxiliary function being used throughout the tests.
     pub(crate) fn setup_vm_with_memory(mem_size: usize) -> KvmVm {
         let mut vm = setup_vm();
+        // KVM memory slots must fit the host granule, including 64-KiB ARM hosts.
+        let mem_size = crate::align_up!(mem_size, host_page_size());
         let gm = single_region_mem_raw(mem_size);
         vm.register_dram_memory_regions(gm).unwrap();
         vm
@@ -1432,6 +1454,30 @@ pub(crate) mod tests {
                 i == 0,
             );
         }
+    }
+
+    #[test]
+    #[cfg(target_arch = "aarch64")]
+    fn test_arm_msi_route_preserves_requester_across_pci_domains() {
+        let vm = setup_vm_with_memory(mib_to_bytes(128));
+        enable_irqchip(&vm);
+        let vm = Arc::new(vm);
+        assert!(vm.common.fd.check_extension(kvm_ioctls::Cap::MsiDevid));
+        let group = KvmVm::create_msix_group(vm.clone(), 1).unwrap();
+        let config = MsixTableEntry {
+            msg_addr_lo: 0,
+            msg_addr_hi: 0,
+            msg_data: 0,
+            vector_ctl: 0,
+        };
+        group
+            .register(0, &config, PciSBDF::new(7, 25, 3, 0))
+            .unwrap();
+        let routes = vm.common.interrupts.lock().unwrap();
+        let entry = &routes[&group.vectors[0].gsi].entry;
+        assert_eq!(entry.flags, KVM_MSI_VALID_DEVID);
+        // SAFETY: register populated a KVM_IRQ_ROUTING_MSI entry.
+        assert_eq!(unsafe { entry.u.msi.__bindgen_anon_1.devid }, 0x1918);
     }
 
     #[test]

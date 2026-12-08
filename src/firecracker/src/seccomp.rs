@@ -116,6 +116,26 @@ mod tests {
 
     use super::*;
 
+    // Debug and non-musl builds embed empty default policies.
+    #[cfg(all(target_env = "musl", not(debug_assertions)))]
+    #[test]
+    fn test_vcpu_filter_allows_msi_eventfd_drain() {
+        use vmm_sys_util::eventfd::EventFd;
+
+        let filter = get_default_filters().unwrap().remove("vcpu").unwrap();
+        assert!(!filter.is_empty());
+        let event = EventFd::new(libc::EFD_NONBLOCK).unwrap();
+        event.write(1).unwrap();
+        let (count, empty) = std::thread::spawn(move || {
+            vmm::seccomp::apply_filter(&filter).unwrap();
+            (event.read(), event.read())
+        })
+        .join()
+        .unwrap();
+        assert_eq!(count.unwrap(), 1);
+        assert_eq!(empty.unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    }
+
     #[test]
     fn test_get_filters() {
         let mut filters = get_empty_filters();

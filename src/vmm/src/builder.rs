@@ -247,6 +247,7 @@ pub fn build_microvm_for_boot(
         )?;
         *vm.resource_allocator() = allocator;
     }
+    vm.common.numa = vm_resources.numa.clone();
     vm.register_dram_memory_regions(guest_memory)?;
 
     // Allocate memory as soon as possible to make hotpluggable memory available to all consumers,
@@ -372,11 +373,19 @@ pub fn build_microvm_for_boot(
         )?;
     }
 
-    attach_vfio_devices(
-        &mut device_manager,
-        &vm,
-        &vm_resources.device_passthrough.configs,
-    )?;
+    if let Some(topology) = &vm_resources.pci_topology {
+        device_manager.attach_static_topology(
+            &kvm_vm,
+            topology,
+            &vm_resources.device_passthrough.configs,
+        )?;
+    } else {
+        attach_vfio_devices(
+            &mut device_manager,
+            &vm,
+            &vm_resources.device_passthrough.configs,
+        )?;
+    }
 
     #[cfg(target_arch = "aarch64")]
     device_manager.attach_legacy_devices_aarch64(

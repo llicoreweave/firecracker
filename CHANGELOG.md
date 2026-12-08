@@ -10,9 +10,20 @@ and this project adheres to
 
 ### Added
 
+- VFIO MSI interrupts for assigned devices without MSI-X, including bounded
+  multiple messages and per-vector masking.
+- Opt-in peer BAR DMA through VFIO cdev/IOMMUFD for explicitly configured PCI
+  graphs, with startup export/import validation and fixed endpoint addresses.
+  See [NUMA and PCI topology](docs/pci-numa.md#peer-dma-and-interrupts).
+- Explicit aarch64 NUMA and static PCI topology through device-tree CPU, RAM and
+  PCI-root locality, configured PCI domains and NUMA distances.
+- Caller-configured PCI roots, bridges, bus numbers and endpoint addresses with
+  NUMA root affinity. See [NUMA and PCI topology](docs/pci-numa.md).
 - Added `pci_mmio64.base_gib` and `pci_mmio64.size_gib` machine settings for the
   preboot PCI MMIO64 aperture on x86_64 and aarch64. See
   [PCI MMIO64 configuration](docs/pci-mmio64.md).
+- Explicit x86_64 KVM NUMA configuration with CPU affinity, memory binding and
+  ACPI SRAT/SLIT. See [NUMA configuration](docs/numa.md).
 - [#6226](https://github.com/firecracker-microvm/firecracker/pull/6226),
   [#6227](https://github.com/firecracker-microvm/firecracker/pull/6227),
   [#6228](https://github.com/firecracker-microvm/firecracker/pull/6228),
